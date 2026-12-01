@@ -1,0 +1,6 @@
+# Normalise line endings so the repo reads the same on every machine.
+* text=auto eol=lf
+
+# Keep binaries binary.
+*.png binary
+*.db  binary

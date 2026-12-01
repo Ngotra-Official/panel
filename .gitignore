@@ -1,0 +1,9 @@
+# runtime state — never commit
+data/
+.env
+
+# sqlite side files if the directory is ever moved
+*.db
+*.db-wal
+*.db-shm
+vault.key
