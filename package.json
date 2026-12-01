@@ -1,0 +1,16 @@
+{
+  "name": "loopix-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Loopix Client control panel - zero-dependency auth server",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "secret": "node server.js --show-secret",
+    "rotate": "node server.js --rotate-secret",
+    "create-admin": "node server.js --create-admin"
+  }
+}

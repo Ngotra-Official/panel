@@ -51,8 +51,12 @@ views.setAssetVersion(
 /* ------------------------------------------------------------------ config --- */
 
 const CONFIG = {
-  port: Number(process.env.LOOPIX_PORT || 8080),
-  host: process.env.LOOPIX_HOST || '127.0.0.1',
+  // LOOPIX_PORT wins; PORT is the convention every PaaS injects (Render,
+  // Railway, Fly, Koyeb, Heroku), so the panel deploys without extra config.
+  port: Number(process.env.LOOPIX_PORT || process.env.PORT || 8080),
+  // Default to loopback for local safety, but a managed host must be reachable
+  // from its proxy, so the presence of PORT implies 0.0.0.0 unless told otherwise.
+  host: process.env.LOOPIX_HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1'),
   sessionIdleMs: Number(process.env.LOOPIX_SESSION_IDLE_MS || 8 * 3600_000),
   sessionMaxMs: Number(process.env.LOOPIX_SESSION_MAX_MS || 12 * 3600_000),
   pageSize: 25,
