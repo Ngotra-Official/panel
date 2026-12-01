@@ -1042,6 +1042,53 @@ const server = http.createServer(async (req, res) => {
 
 /* -------------------------------------------------------------------- boot --- */
 
+/*
+ * Connection handling.
+ *
+ * Node closes an idle keep-alive socket after 5 s by default. Cloudflare keeps
+ * its edge connections open far longer and reuses a socket the origin has
+ * already dropped, which shows up as random 502/522 pages while the process
+ * still reports "online". Staying above Cloudflare's idle window keeps reuse
+ * safe.
+ */
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 30_000;
+
+server.on('clientError', (err, socket) => {
+  if (socket && socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+});
+
+server.on('error', (err) => {
+  /*
+   * A failed bind (EADDRINUSE, EACCES, ...) leaves the process alive with no
+   * listener: pm2 reports "online", the port answers nothing, and the site
+   * looks dead. Exit so the supervisor restarts it and the log tells the story.
+   */
+  console.error(`[server] ${err.code || err.name}: ${err.message} - exiting`);
+  process.exit(1);
+});
+
+/*
+ * Watchdog.
+ *
+ * Everything here is synchronous: SQLite writes and scrypt hashing run on the
+ * event loop. A wedged database lock therefore freezes the loop, the listener
+ * stops accepting, and the site looks dead while pm2 still says "online". If
+ * the loop stalls past the threshold, exit so the supervisor replaces it.
+ */
+const LOOP_TICK_MS = 5000;
+const LOOP_STALL_MS = 30000;
+let loopTick = Date.now();
+setInterval(() => { loopTick = Date.now(); }, LOOP_TICK_MS).unref();
+setInterval(() => {
+  const stall = Date.now() - loopTick - LOOP_TICK_MS;
+  if (stall > LOOP_STALL_MS) {
+    console.error(`[watchdog] event loop stalled for ${stall} ms - exiting so pm2 can restart`);
+    process.exit(1);
+  }
+}, LOOP_TICK_MS).unref();
+
 function handleCli() {
   const [, , flag, arg] = process.argv;
 
@@ -1133,3 +1180,12 @@ function shutdown() {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason && reason.stack ? reason.stack : reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err && err.stack ? err.stack : err);
+  process.exit(1);
+});
