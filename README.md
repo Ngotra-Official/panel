@@ -267,6 +267,51 @@ server {
 Keep `data/` out of any web root and back up `panel.db` plus `vault.key` together —
 `vault.key` decrypts the stored API secret.
 
+## Updating a live panel
+
+`data/` is gitignored, so a pull never touches the database, the vault key or the
+uploaded builds. The schema is additive — `lib/db.js` runs `CREATE TABLE IF NOT
+EXISTS` plus nullable `ADD COLUMN` migrations on every start, so an existing
+database keeps working across versions.
+
+```bash
+cd /path/to/panel
+
+git pull --ff-only                 # 1. code
+node server.js --migrate           # 2. schema (idempotent, safe any time)
+node server.js --show-secret       # 3. confirm the secret did not change
+
+pm2 restart loopix --update-env    # 4a. pm2
+# systemctl restart loopix         # 4b. systemd
+# node server.js                   # 4c. foreground
+
+curl -s localhost:8080/healthz     # 5. {"ok":true,...}
+```
+
+`--migrate` opens the configured database, creates anything missing, applies the
+column migrations, prints the table list and row counts, then exits — it does not
+start the server and does not create an admin.
+
+Back up before an update if the panel is live:
+
+```bash
+mkdir -p backups
+tar czf backups/panel-$(date +%F-%H%M).tgz data/panel.db data/vault.key data/builds
+```
+
+### Rolling back
+
+```bash
+git log --oneline -5
+git checkout <sha>
+node server.js --migrate
+pm2 restart loopix
+```
+
+Because migrations only add nullable columns, an older build reads a newer
+database without losing data. Restore the tarball if you need to move forward
+again.
+
 ## Wiring the Android client
 
 **1. Base URL** — `app/src/main/jni/NativeGuard.cpp`, key `0`:

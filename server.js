@@ -1385,6 +1385,23 @@ setInterval(() => {
 function handleCli() {
   const [, , flag, arg] = process.argv;
 
+  if (flag === '--migrate') {
+    const tables = store.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+
+    console.log(`\ndatabase ready  ${store.DATA_DIR}`);
+    console.log(`tables (${tables.length})  ${tables.join(', ')}\n`);
+    for (const table of ['admins', 'licenses', 'builds', 'loader_sessions', 'client_sessions', 'audit']) {
+      if (!tables.includes(table)) continue;
+      const { c } = store.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get();
+      console.log(`  ${table.padEnd(16)} ${c}`);
+    }
+    console.log('\nschema and additive migrations are up to date\n');
+    process.exit(0);
+  }
+
   if (flag === '--create-admin') {
     const username = arg || process.env.LOOPIX_ADMIN_USER || 'admin';
     if (findAdmin(username)) {
