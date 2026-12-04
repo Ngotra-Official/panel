@@ -82,6 +82,12 @@ Copy `.env.example` to `.env` and edit, or set real environment variables
 
 ## What lives in the panel
 
+**Builds** — the update pipeline. Upload `libClient.so` and `inject` with a version
+number, optionally publish immediately. One build is active at a time; the loader
+always receives the active one. Every upload is checked for ELF magic, hashed with
+SHA-256, and stored under `data/builds/<id>/`. Activate, download or delete any build
+from the table. The loader never downloads a build without a valid license first.
+
 **Licenses** — `LOOPIX-XXXX-XXXX-XXXX-XXXX` keys. Generate up to 50 at a time with a
 tier and an expiry (`0` days = lifetime). Each key is bound to the first hardware ID
 that redeems it. Row actions: ban/unban, revoke/restore, reset HWID, +30 days, delete.
@@ -116,7 +122,83 @@ Failures always come back as `{success: false, message, code}` where `code` is o
 
 `GET /healthz` returns `{ok: true}` — point your uptime monitor at it.
 
-### How a request is authenticated
+## Loader API
+
+The loader authenticates with a license key and then downloads the active build. It
+uses a separate session table from the in-game client, so updating a build never kicks
+a running game.
+
+| Endpoint | Method | Auth | Purpose |
+| --- | --- | --- | --- |
+| `/api/v1/loader/auth` | POST | HMAC + license key | Returns a bearer token and the active build manifest |
+| `/api/v1/loader/file/:name` | GET | `?token=` | Streams `libClient.so` or `inject` |
+
+`POST /api/v1/loader/auth` body:
+
+```json
+{
+  "key": "LOOPIX-XXXX-XXXX-XXXX-XXXX",
+  "hwid": "a1b2c3d4...",
+  "device": "Xiaomi M2101K7AG",
+  "ts": 1796370000000,
+  "nonce": "3f9c...32-hex-chars"
+}
+```
+
+Success:
+
+```json
+{
+  "success": true,
+  "sessionid": "…",
+  "tier": "premium",
+  "expiresAt": null,
+  "sessionExpiresAt": 1796371800000,
+  "build": {
+    "id": 3,
+    "version": "1.2.0",
+    "files": [
+      { "name": "libClient.so", "size": 1762328, "sha256": "…", "url": "https://panel/api/v1/loader/file/libClient.so?token=…" },
+      { "name": "inject",       "size": 191448,  "sha256": "…", "url": "https://panel/api/v1/loader/file/inject?token=…" }
+    ]
+  }
+}
+```
+
+The bearer token is good for **30 minutes**, is tied to the license, and is revoked
+when the license is banned, revoked, expired or deleted. File downloads send
+`X-Build-Version` and `X-Build-Sha256` headers; the loader still verifies size and hash
+before replacing anything. Each download increments the build's counter.
+
+If `api.publicUrl` is empty the manifest builds absolute URLs from the request's
+`Host` header. Set *Settings → Public base URL* when the panel sits behind a proxy so
+the URLs point at the public origin.
+
+## Wiring the loader
+
+Open `Android/loader/src/com/client/loader/MainActivity.java` and set:
+
+```java
+private static final String PANEL_URL    = "http://192.168.1.20:8080";
+private static final String PANEL_SECRET = "<Settings → signing secret>";
+```
+
+Rebuild the APK (`cd Android\loader && build-apk.bat`). On the phone:
+
+1. Install the APK and grant root.
+2. Paste the license key into the **LICENSE KEY** field.
+3. Tap **INSTALL & INJECT**.
+
+The loader authenticates, binds the license to the device's Android ID, downloads the
+active build, installs it to `/data/local/tmp`, and injects. If the panel is down it can
+run a cached build for 72 hours after the last successful check; a bundled build is the
+last resort.
+
+Both constants can also be set at runtime: tap the `panel:` line at the bottom of the
+loader to open the connection dialog. That is handy for testing on a LAN without
+rebuilding.
+
+## How a request is authenticated
 
 Every client call must carry:
 
@@ -249,3 +331,28 @@ wire. That is the part that actually protects your keys.
 - CSP: `default-src 'none'` with only self-hosted CSS, images and forms allowed.
 - Audit log: every admin mutation plus every client grant, denial, build sighting and
   session kill. Append-only; there is no delete route.
+
+## Wiring the loader APK
+
+The Android loader in `../Android/loader` uses the **Loader API** above, not the
+game client API. Set `PANEL_URL` + `PANEL_SECRET` in
+`loader/src/com/client/loader/MainActivity.java` (or paste them at runtime from
+the footer dialog) and publish a build from **Builds**.
+
+Sign-in calls `POST /api/v1/loader/auth`; on success the loader downloads the
+active build, signs a local grant for the injected client, starts the game and
+injects. The grant is HMAC-signed with a build-time key shared only with
+`jni/Auth.cpp`, so it keeps working while the panel secret is rotated and dies on
+its own after 24 hours (or the license expiry, if sooner). **SIGN OUT** in the
+loader deletes it immediately.
+
+### Verifying the panel
+
+```
+node tools/e2e.js
+```
+
+Starts a throwaway panel on a temp data dir, logs in as the auto-created admin,
+uploads the current `libClient.so` + `inject` from `../Android`, performs a signed
+loader auth, downloads both files and checks size + SHA-256, then confirms that an
+unknown license, a tampered signature and an unsigned download are all rejected.

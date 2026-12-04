@@ -66,6 +66,10 @@ const CONFIG = {
 const COOKIE = 'loopix_sid';
 const CSRF_COOKIE = 'loopix_csrf';
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const BUILDS_DIR = path.join(store.DATA_DIR, 'builds');
+const MAX_UPLOAD = 72 * 1024 * 1024;
+
+fs.mkdirSync(BUILDS_DIR, { recursive: true });
 
 /* ------------------------------------------------------------- secret vault --- */
 
@@ -365,6 +369,7 @@ H.get('/', (ctx) => {
   if (!auth) return;
   const now = Date.now();
   const raw = store.licenseQueries.stats.get(now, now, now + 7 * 86_400_000);
+  const buildStats = store.buildQueries.stats.get();
   render(ctx, {
     title: 'Dashboard',
     active: '/',
@@ -378,9 +383,163 @@ H.get('/', (ctx) => {
       },
       recentAudit: store.auditQueries.recent.all(8),
       liveSessions: store.clientQueries.countActive.get().c,
-      apiBase: publicUrl(ctx)
+      apiBase: publicUrl(ctx),
+      build: store.buildQueries.active.get() || null,
+      loaderDownloads: buildStats.downloads || 0
     })
   });
+});
+
+/* ---- builds ---- */
+
+const isElf = (buf) =>
+  Boolean(buf) && buf.length > 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46;
+
+const buildFilePath = (build, name) => path.join(BUILDS_DIR, String(build.id), name);
+
+H.get('/builds', (ctx) => {
+  const auth = requireAdmin(ctx);
+  if (!auth) return;
+  const stats = store.buildQueries.stats.get();
+  render(ctx, {
+    title: 'Builds',
+    active: '/builds',
+    body: views.buildsPage({
+      builds: store.buildQueries.list.all(100, 0),
+      activeBuild: store.buildQueries.active.get() || null,
+      stats: { total: stats.total || 0, active: stats.active || 0 },
+      csrf: auth.session.csrf,
+      message: ctx.query.get('ok') || ''
+    })
+  });
+});
+
+H.postRaw('/builds/upload', async (ctx, raw) => {
+  // Multipart can't be parsed until the bytes are in hand, so the session and
+  // CSRF field are checked here rather than by requireAdmin().
+  const auth = loadSession(ctx);
+  if (!auth) return ctx.redirect('/login');
+
+  const type = String(ctx.req.headers['content-type'] || '');
+  if (!/multipart\/form-data/i.test(type)) return fail(ctx, 400, 'Expected a multipart upload.');
+
+  const { fields, files } = H.parseMultipart(raw, type);
+  if (!fields.csrf || !sec.safeEqual(fields.csrf, auth.session.csrf)) {
+    return fail(ctx, 403, 'Invalid or expired form token. Reload the page.');
+  }
+
+  const version = String(fields.version || '').trim().slice(0, 40);
+  const notes = String(fields.notes || '').trim().slice(0, 300);
+  const publish = fields.activate === '1';
+
+  if (!/^[0-9A-Za-z][0-9A-Za-z._-]{0,39}$/.test(version)) {
+    return fail(ctx, 400, 'Version must be 1-40 chars: letters, numbers, dot, dash, underscore.');
+  }
+
+  const lib = files.lib;
+  const inject = files.inject;
+  if (!lib || !lib.data.length) return fail(ctx, 400, 'Missing libClient.so upload.');
+  if (!inject || !inject.data.length) return fail(ctx, 400, 'Missing inject upload.');
+  if (lib.data.length > 32 * 1024 * 1024 || inject.data.length > 32 * 1024 * 1024) {
+    return fail(ctx, 413, 'Each file must be 32 MB or smaller.');
+  }
+  if (!isElf(lib.data)) return fail(ctx, 400, 'libClient.so is not an ELF binary.');
+  if (!isElf(inject.data)) return fail(ctx, 400, 'inject is not an ELF binary.');
+
+  const libSha = crypto.createHash('sha256').update(lib.data).digest('hex');
+  const injectSha = crypto.createHash('sha256').update(inject.data).digest('hex');
+
+  const info = store.buildQueries.insert.run(
+    version,
+    'libClient.so', lib.data.length, libSha,
+    'inject', inject.data.length, injectSha,
+    notes || null,
+    publish ? 1 : 0,
+    Date.now(),
+    auth.admin.username
+  );
+  const id = Number(info.lastInsertRowid);
+
+  const dir = path.join(BUILDS_DIR, String(id));
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(buildFilePath({ id }, 'libClient.so'), lib.data);
+    fs.writeFileSync(buildFilePath({ id }, 'inject'), inject.data);
+  } catch (err) {
+    store.buildQueries.remove.run(id);
+    console.error('[builds] write failed:', err);
+    return fail(ctx, 500, 'Could not store the uploaded files.');
+  }
+
+  if (publish) {
+    store.transaction(() => {
+      store.buildQueries.clearActive.run();
+      store.buildQueries.activate.run(id);
+    });
+  }
+
+  store.audit(
+    auth.admin.username,
+    'build.upload',
+    version,
+    `${lib.data.length + inject.data.length} bytes ${publish ? 'published' : 'staged'}`,
+    ctx.ip
+  );
+  ctx.redirect('/builds?ok=' + encodeURIComponent(`Build ${version} uploaded${publish ? ' and published' : ''}.`));
+}, { maxBody: MAX_UPLOAD });
+
+H.post('/builds/:id/activate', async (ctx, body) => {
+  const auth = requireAdmin(ctx, body);
+  if (!auth) return;
+  const build = store.buildQueries.byId.get(Number(ctx.params.id));
+  if (!build) return fail(ctx, 404, 'Build not found.');
+
+  store.transaction(() => {
+    store.buildQueries.clearActive.run();
+    store.buildQueries.activate.run(build.id);
+  });
+  store.audit(auth.admin.username, 'build.activate', build.version, null, ctx.ip);
+  ctx.redirect('/builds?ok=' + encodeURIComponent(`Build ${build.version} is now live.`));
+});
+
+H.post('/builds/:id/delete', async (ctx, body) => {
+  const auth = requireAdmin(ctx, body);
+  if (!auth) return;
+  const build = store.buildQueries.byId.get(Number(ctx.params.id));
+  if (!build) return fail(ctx, 404, 'Build not found.');
+
+  store.buildQueries.remove.run(build.id);
+  try {
+    fs.rmSync(path.join(BUILDS_DIR, String(build.id)), { recursive: true, force: true });
+  } catch (err) {
+    console.error('[builds] cleanup failed:', err);
+  }
+  store.audit(auth.admin.username, 'build.delete', build.version, null, ctx.ip);
+  ctx.redirect('/builds?ok=' + encodeURIComponent(`Build ${build.version} deleted.`));
+});
+
+H.get('/builds/:id/file/:which', (ctx) => {
+  const auth = requireAdmin(ctx);
+  if (!auth) return;
+  const build = store.buildQueries.byId.get(Number(ctx.params.id));
+  if (!build) return fail(ctx, 404, 'Build not found.');
+
+  const name = ctx.params.which === 'inject' ? 'inject' : ctx.params.which === 'libClient.so' ? 'libClient.so' : null;
+  if (!name) return fail(ctx, 400, 'Unknown file.');
+
+  const file = buildFilePath(build, name);
+  if (!fs.existsSync(file)) return fail(ctx, 404, 'File is missing on disk.');
+
+  const stat = fs.statSync(file);
+  ctx.res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Content-Disposition': `attachment; filename="${name}"`,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  });
+  fs.createReadStream(file).pipe(ctx.res);
+  ctx.sent = true;
 });
 
 /* ---- licenses ---- */
@@ -638,6 +797,7 @@ H.get('/settings', (ctx) => {
       secretSet: Boolean(apiSecret()),
       secretPlain: apiSecret(),
       appHashes: store.getSetting('api.appHashes', '') || '',
+      activeBuild: store.buildQueries.active.get() || null,
       message: ctx.query.get('ok') || ''
     })
   });
@@ -991,6 +1151,135 @@ H.post('/api/v1/auth/logout', async (ctx, body) => {
   sendSigned(ctx, { success: true });
 });
 
+/* ------------------------------------------------------------- loader API --- */
+
+const LOADER_SESSION_MS = 30 * 60_000;
+const BUILD_FILES = ['libClient.so', 'inject'];
+
+/**
+ * The loader talks to this instead of the game client auth path. It proves a
+ * license key, gets a short bearer token, and receives the active build with
+ * absolute download URLs. The game client keeps its own session, so updating
+ * from the loader never kicks a running game.
+ */
+function loaderManifest(ctx, build, token) {
+  if (!build) return null;
+  const base = publicUrl(ctx).replace(/\/+$/, '');
+  return {
+    id: build.id,
+    version: build.version,
+    notes: build.notes || '',
+    files: [
+      {
+        name: 'libClient.so',
+        size: build.lib_size,
+        sha256: build.lib_sha256,
+        url: `${base}/api/v1/loader/file/libClient.so?token=${encodeURIComponent(token)}`
+      },
+      {
+        name: 'inject',
+        size: build.inject_size,
+        sha256: build.inject_sha256,
+        url: `${base}/api/v1/loader/file/inject?token=${encodeURIComponent(token)}`
+      }
+    ]
+  };
+}
+
+H.post('/api/v1/loader/auth', async (ctx, body) => {
+  const check = verifyClient(ctx, body);
+  if (!check.ok) return deny(ctx, 401, check.reason, 'signature');
+
+  const key = String(body.key || '').trim().toUpperCase().slice(0, 64);
+  const hwid = String(body.hwid || '').trim().slice(0, 128);
+  const device = String(body.device || '').trim().slice(0, 120);
+
+  if (!key) return deny(ctx, 400, 'missing license key', 'invalid');
+  if (!hwid) return deny(ctx, 400, 'missing hardware id', 'hwid');
+
+  const ipLimit = sec.rateLimit(`loader-auth:${ctx.ip}`, { windowMs: 60_000, max: 30 });
+  if (!ipLimit.ok) return deny(ctx, 429, 'rate limited', 'ratelimit');
+  const keyLimit = sec.rateLimit(`loader-auth-key:${key}`, { windowMs: 60_000, max: 15 });
+  if (!keyLimit.ok) return deny(ctx, 429, 'rate limited', 'ratelimit');
+
+  const lic = store.licenseQueries.byKey.get(key);
+  const state = licenseState(lic);
+  if (!state.ok) {
+    store.audit('loader', `loader.denied.${state.code}`, key, hwid, ctx.ip);
+    return deny(ctx, 401, state.message, state.code);
+  }
+  if (lic.hwid && lic.hwid !== hwid) {
+    store.audit('loader', 'loader.denied.hwid', key, hwid, ctx.ip);
+    return deny(ctx, 401, 'license bound to another device', 'hwid');
+  }
+  if (!lic.hwid) store.licenseQueries.bindHwid.run(hwid, lic.id);
+
+  const token = sec.randomToken(24);
+  const now = Date.now();
+  store.loaderQueries.killByLicense.run(lic.id);
+  store.loaderQueries.create.run(token, lic.id, hwid, ctx.ip, device || null, now, now + LOADER_SESSION_MS);
+  store.licenseQueries.seen.run(now, ctx.ip, lic.id);
+
+  const build = store.buildQueries.active.get() || null;
+  store.audit('loader', 'loader.auth', key, `${hwid} ${device || ''}`.trim(), ctx.ip);
+
+  sendSigned(ctx, {
+    success: true,
+    sessionid: token,
+    tier: lic.tier,
+    expiresAt: lic.expires_at,
+    sessionExpiresAt: now + LOADER_SESSION_MS,
+    build: loaderManifest(ctx, build, token)
+  });
+});
+
+H.get('/api/v1/loader/file/:name', (ctx) => {
+  const limit = sec.rateLimit(`loader-file:${ctx.ip}`, { windowMs: 60_000, max: 120 });
+  if (!limit.ok) return ctx.text('rate limited', 429);
+
+  const token = String(ctx.query.get('token') || '').trim().slice(0, 64);
+  const session = token ? store.loaderQueries.get.get(token) : null;
+  if (!session || !session.active) return ctx.text('unauthorized', 401);
+
+  const now = Date.now();
+  if (session.expires_at < now) {
+    store.loaderQueries.kill.run(token);
+    return ctx.text('session expired', 401);
+  }
+
+  const lic = store.licenseQueries.byId.get(session.license_id);
+  const state = licenseState(lic);
+  if (!state.ok) {
+    store.loaderQueries.killByLicense.run(session.license_id);
+    return ctx.text(state.message, 401);
+  }
+
+  const build = store.buildQueries.active.get();
+  if (!build) return ctx.text('no active build', 404);
+
+  const name = ctx.params.name;
+  if (!BUILD_FILES.includes(name)) return ctx.text('unknown file', 404);
+
+  const file = buildFilePath(build, name);
+  if (!fs.existsSync(file)) return ctx.text('file missing on server', 404);
+
+  const stat = fs.statSync(file);
+  ctx.res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Content-Disposition': `attachment; filename="${name}"`,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Build-Version': build.version,
+    'X-Build-Sha256': name === 'libClient.so' ? build.lib_sha256 : build.inject_sha256
+  });
+  fs.createReadStream(file).pipe(ctx.res);
+  ctx.sent = true;
+
+  store.buildQueries.bumpDownloads.run(build.id);
+  store.audit('loader', 'loader.download', lic.license_key, `${build.version} ${name}`, ctx.ip);
+});
+
 H.get('/healthz', (ctx) => ctx.json({ ok: true, time: Date.now(), name: 'loopix-panel' }));
 
 /* ------------------------------------------------------------------ server --- */
@@ -1026,7 +1315,11 @@ const server = http.createServer(async (req, res) => {
 
     const ctx = new H.Context(req, res, { url, params: found.params || {} });
     let body = {};
-    if (req.method === 'POST') body = await H.readBody(req);
+    if (req.method === 'POST') {
+      body = found.raw
+        ? await H.readRawBody(req, found.maxBody || MAX_UPLOAD)
+        : await H.readBody(req);
+    }
     await found.handler(ctx, body);
   } catch (err) {
     const status = err.statusCode || 500;
@@ -1053,7 +1346,7 @@ const server = http.createServer(async (req, res) => {
  */
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
-server.requestTimeout = 30_000;
+server.requestTimeout = 120_000;
 
 server.on('clientError', (err, socket) => {
   if (socket && socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
@@ -1146,6 +1439,7 @@ const bootSecret = ensureApiSecret();
 // Clients that stop sending heartbeats fall off the live list.
 setInterval(() => {
   store.clientQueries.purgeStale.run(Date.now() - CONFIG.clientIdleMs, Date.now());
+  store.loaderQueries.purgeStale.run(Date.now());
   sec.sweepBuckets();
 }, 60_000).unref();
 
